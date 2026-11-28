@@ -8,7 +8,9 @@ enum PacketType {
   audio(1),
   stage(2),
   heartbeat(3),
-  clientJoin(4); // Sinyal pendaftaran berkala dari HP Jamaah ke HP Ketua
+  clientJoin(4),
+  batonClaim(5),    // Sinyal pengambilalihan estafet pembimbing
+  batonRelease(6);  // Sinyal pelepasan estafet (mic dimatikan)
 
   final int value;
   const PacketType(this.value);
@@ -47,21 +49,32 @@ class UdpService {
   final _clientCountController = StreamController<int>.broadcast();
   final _flushController = StreamController<bool>.broadcast();
 
+  // Stream Controllers Khusus Mode Estafet Multi-Pembimbing
+  final _otherLeaderSpeakingController = StreamController<bool>.broadcast();
+  final _batonClaimedController = StreamController<int>.broadcast();
+
   Stream<Uint8List> get onAudioReceived => _audioController.stream;
   Stream<HajjStage> get onStageReceived => _stageController.stream;
   Stream<bool> get onLeaderSpeaking => _isLeaderSpeakingController.stream;
   Stream<bool> get onLeaderOnline => _isLeaderOnlineController.stream;
   Stream<int> get onClientCountChanged => _clientCountController.stream;
   Stream<bool> get onFlushBuffer => _flushController.stream;
+  Stream<bool> get onOtherLeaderSpeaking => _otherLeaderSpeakingController.stream;
+  Stream<int> get onBatonClaimed => _batonClaimedController.stream;
 
   bool _isLeaderSpeaking = false;
   bool _isLeaderOnline = false;
   HajjStage? _lastKnownStage;
   InternetAddress? _leaderAddress;
 
+  // ID unik pengirim untuk estafet (berdasarkan byte terakhir IP lokal atau acak)
+  int _mySenderId = (DateTime.now().millisecondsSinceEpoch & 0xFE) + 1;
+  int get mySenderId => _mySenderId;
+
   // Sequence ID untuk deduplikasi paket audio
   int _audioSeq = 0;
-  int _lastAudioSeq = -1;
+  int? _activeSpeakerId;
+  final Map<int, int> _lastSeqPerSender = {};
 
   // Daftar klien Jamaah yang terhubung (di sisi Ketua)
   final Map<String, _ClientInfo> _knownClients = {};
@@ -101,6 +114,11 @@ class UdpService {
             final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
             targets.add('$prefix.255'); // Subnet broadcast
             targets.add('$prefix.1');   // Hotspot Gateway / IP Ketua
+
+            final lastOctet = int.tryParse(parts[3]);
+            if (lastOctet != null && lastOctet > 0 && lastOctet < 255) {
+              _mySenderId = lastOctet;
+            }
           }
         }
       }
@@ -115,7 +133,7 @@ class UdpService {
     _cachedTargets = list;
   }
 
-  /// Inisialisasi Mode KETUA (Admin / Broadcaster)
+  /// Inisialisasi Mode KETUA (Admin / Pembimbing)
   Future<void> initAsLeader() async {
     await close();
     await _refreshTargetAddresses();
@@ -127,27 +145,52 @@ class UdpService {
         reuseAddress: true,
         reusePort: true,
       );
+      _socket?.broadcastEnabled = true;
+
+      // Join multicast agar antar pembimbing juga saling terhubung
+      try {
+        final interfaces = await NetworkInterface.list(
+          includeLoopback: false,
+          type: InternetAddressType.IPv4,
+        );
+        for (final iface in interfaces) {
+          try {
+            _socket?.joinMulticast(multicastAddress, iface);
+          } catch (_) {}
+        }
+      } catch (_) {
+        try {
+          _socket?.joinMulticast(multicastAddress);
+        } catch (_) {}
+      }
+
+      // Listen paket dari Jamaah & Pembimbing lain
+      _socket?.listen((RawSocketEvent event) {
+        if (event == RawSocketEvent.read) {
+          final datagram = _socket?.receive();
+          if (datagram != null && datagram.data.isNotEmpty) {
+            _processIncomingLeaderPacket(datagram);
+          }
+        }
+      });
     } catch (_) {
-      // Jika port 50005 bentrok, bind ke ephemeral port
-      _socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      try {
+        _socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+        _socket?.broadcastEnabled = true;
+      } catch (_) {}
     }
 
-    _socket?.broadcastEnabled = true;
-    _socket?.multicastLoopback = false;
-
-    // Listen paket dari Jamaah (misal: Sinyal Join / Ping)
-    _socket?.listen((RawSocketEvent event) {
-      if (event == RawSocketEvent.read) {
-        final datagram = _socket?.receive();
-        if (datagram != null && datagram.data.isNotEmpty) {
-          _processIncomingLeaderPacket(datagram);
-        }
-      }
-    });
+    // Umumkan kehadiran ke jaringan agar pembimbing lain saling tahu
+    sendClientJoin();
 
     // Kirim sinyal heartbeat setiap 2 detik
     _heartbeatTimer = Timer.periodic(const Duration(seconds: 2), (timer) {
       sendHeartbeat();
+    });
+
+    // Kirim ping berkala
+    _pingTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      sendClientJoin();
     });
 
     // Bersihkan daftar jamaah yang disconnect (tidak kirim ping > 12 detik)
@@ -209,7 +252,7 @@ class UdpService {
     });
   }
 
-  /// Memproses paket yang diterima di sisi KETUA (dari Jamaah)
+  /// Memproses paket yang diterima di sisi KETUA (dari Jamaah & Rekan Pembimbing)
   void _processIncomingLeaderPacket(Datagram datagram) {
     final packet = datagram.data;
     final typeVal = packet[0];
@@ -218,20 +261,82 @@ class UdpService {
     if (type == PacketType.clientJoin) {
       _registerClient(datagram.address);
 
-      // Balas langsung ke Jamaah tersebut dengan Heartbeat dan Tahapan terakhir
+      // Balas langsung dengan Heartbeat dan Tahapan terakhir
       _sendDirectPacket(
-        Uint8List.fromList([PacketType.heartbeat.value]),
+        Uint8List.fromList([PacketType.heartbeat.value, _mySenderId]),
         datagram.address,
       );
 
       if (_lastKnownStage != null) {
         final jsonBytes = utf8.encode(_lastKnownStage!.toJson());
-        final stagePacket = Uint8List(1 + jsonBytes.length);
+        final stagePacket = Uint8List(2 + jsonBytes.length);
         stagePacket[0] = PacketType.stage.value;
-        stagePacket.setRange(1, stagePacket.length, jsonBytes);
+        stagePacket[1] = _mySenderId;
+        stagePacket.setRange(2, stagePacket.length, jsonBytes);
         _sendDirectPacket(stagePacket, datagram.address);
       }
+      return;
     }
+
+    // Paket dari Rekan Pembimbing Lain (Estafet)
+    if (type == PacketType.batonClaim) {
+      final claimantId = packet.length > 1 ? packet[1] : 0;
+      if (claimantId != _mySenderId) {
+        _otherLeaderSpeakingController.add(true);
+        _batonClaimedController.add(claimantId);
+      }
+      return;
+    }
+
+    if (type == PacketType.batonRelease) {
+      _otherLeaderSpeakingController.add(false);
+      _speechTimeoutTimer?.cancel();
+      return;
+    }
+
+    if (type == PacketType.stage) {
+      final payload = packet.length > 2 && packet[1] != 0 ? packet.sublist(2) : packet.sublist(1);
+      try {
+        final jsonString = utf8.decode(payload);
+        final stage = HajjStage.fromJson(jsonString);
+        _lastKnownStage = stage;
+        _stageController.add(stage);
+      } catch (_) {}
+      return;
+    }
+
+    if (type == PacketType.audio) {
+      if (packet.length < 4) return;
+      final senderId = packet[1];
+      if (senderId == _mySenderId) return; // Abaikan audio dari HP sendiri
+
+      final seq = (packet[2] << 8) | packet[3];
+      final payload = packet.sublist(4);
+
+      // Tandai bahwa ada pembimbing lain yang sedang bicara
+      _markOtherLeaderSpeaking(senderId);
+
+      // Deduplikasi
+      final lastSeq = _lastSeqPerSender[senderId] ?? -1;
+      if (lastSeq >= 0) {
+        final diff = seq - lastSeq;
+        if (diff <= 0 && diff > -1000) return;
+      }
+      _lastSeqPerSender[senderId] = seq;
+
+      // Teruskan audio agar pembimbing yang mendengarkan bisa memantau suara rekannya
+      _audioController.add(payload);
+      return;
+    }
+  }
+
+  void _markOtherLeaderSpeaking(int senderId) {
+    _otherLeaderSpeakingController.add(true);
+    _speechTimeoutTimer?.cancel();
+    _speechTimeoutTimer = Timer(const Duration(milliseconds: 600), () {
+      _otherLeaderSpeakingController.add(false);
+      _lastSeqPerSender.remove(senderId);
+    });
   }
 
   void _registerClient(InternetAddress address) {
@@ -249,40 +354,62 @@ class UdpService {
     }
   }
 
-  /// Memproses paket yang diterima di sisi JAMAAH (dari Ketua)
+  /// Memproses paket yang diterima di sisi JAMAAH (dari Pembimbing yang Aktif)
   void _processIncomingListenerPacket(Uint8List packet) {
     final typeVal = packet[0];
     final type = PacketType.fromValue(typeVal);
 
-    // Update status bahwa Ketua online & terjangkau
     _markLeaderOnline();
 
     switch (type) {
       case PacketType.audio:
-        // Paket audio ber-header 3 bytes: [type, seq_high, seq_low]
-        if (packet.length < 3) break;
-        final seq = (packet[1] << 8) | packet[2];
+        if (packet.length < 4) break;
+        final senderId = packet[1];
+        final seq = (packet[2] << 8) | packet[3];
+        final payload = packet.sublist(4);
 
-        // Deduplikasi: buang paket yang sudah/lebih lama (kecuali rollover)
-        if (_lastAudioSeq >= 0) {
-          final diff = seq - _lastAudioSeq;
-          // diff negatif atau nol → duplikat; hanya lewatkan jika rollover (diff < -1000)
+        // Jika terjadi perpindahan pembimbing yang memegang estafet
+        if (_activeSpeakerId != senderId) {
+          _activeSpeakerId = senderId;
+          _lastSeqPerSender[senderId] = seq;
+          _flushController.add(true); // Bersihkan sisa buffer audio pembimbing lama
+          _markLeaderSpeaking();
+          _audioController.add(payload);
+          break;
+        }
+
+        // Deduplikasi untuk pembimbing yang sama
+        final lastSeq = _lastSeqPerSender[senderId] ?? -1;
+        if (lastSeq >= 0) {
+          final diff = seq - lastSeq;
           if (diff <= 0 && diff > -1000) break;
         }
-        _lastAudioSeq = seq;
+        _lastSeqPerSender[senderId] = seq;
 
-        final payload = packet.sublist(3);
         _markLeaderSpeaking();
         _audioController.add(payload);
         break;
 
       case PacketType.stage:
-        final payload = packet.sublist(1);
+        final payload = packet.length > 2 && packet[1] != 0 ? packet.sublist(2) : packet.sublist(1);
         try {
           final jsonString = utf8.decode(payload);
           final stage = HajjStage.fromJson(jsonString);
           _stageController.add(stage);
         } catch (_) {}
+        break;
+
+      case PacketType.batonClaim:
+        final senderId = packet.length > 1 ? packet[1] : 0;
+        _activeSpeakerId = senderId;
+        _flushController.add(true);
+        _markLeaderSpeaking();
+        break;
+
+      case PacketType.batonRelease:
+        _speechTimeoutTimer?.cancel();
+        _isLeaderSpeaking = false;
+        _isLeaderSpeakingController.add(false);
         break;
 
       case PacketType.heartbeat:
@@ -313,36 +440,61 @@ class UdpService {
       _isLeaderSpeakingController.add(true);
     }
     _speechTimeoutTimer?.cancel();
-    _speechTimeoutTimer = Timer(const Duration(milliseconds: 500), () {
+    _speechTimeoutTimer = Timer(const Duration(milliseconds: 600), () {
       _isLeaderSpeaking = false;
       _isLeaderSpeakingController.add(false);
-      _lastAudioSeq = -1; // Reset urutan saat ketua jeda/berhenti bicara
+      _lastSeqPerSender.clear();
     });
   }
 
-  /// Mengirim potongan audio (Mic PCM) — unicast saja ke Jamaah terdaftar
+  /// Mengirim potongan audio (Mic PCM) — Unicast ke Jamaah + Multicast/Broadcast ke Router
   void sendAudioChunk(Uint8List audioBytes) {
     if (_socket == null || audioBytes.isEmpty) return;
 
-    // Header 3 bytes: [type, seq_high, seq_low]
     final seq = _audioSeq & 0xFFFF;
     _audioSeq = (_audioSeq + 1) & 0xFFFF;
 
-    final packet = Uint8List(3 + audioBytes.length);
+    // Header 4 bytes: [type, senderId, seq_high, seq_low]
+    final packet = Uint8List(4 + audioBytes.length);
     packet[0] = PacketType.audio.value;
-    packet[1] = (seq >> 8) & 0xFF;
-    packet[2] = seq & 0xFF;
-    packet.setRange(3, packet.length, audioBytes);
+    packet[1] = _mySenderId & 0xFF;
+    packet[2] = (seq >> 8) & 0xFF;
+    packet[3] = seq & 0xFF;
+    packet.setRange(4, packet.length, audioBytes);
 
     _sendAudioPacket(packet);
   }
 
-  /// Kirim paket audio HANYA unicast ke IP Jamaah terdaftar (tidak broadcast)
+  /// Kirim paket audio ke seluruh klien terdaftar dan jaringan router
   void _sendAudioPacket(Uint8List packet) {
     if (_socket == null) return;
+
+    // 1. Unicast ke setiap HP Jamaah terdaftar
     for (final client in _knownClients.values) {
       _sendDirectPacket(packet, client.address);
     }
+
+    // 2. Multicast & Subnet Broadcast agar Pembimbing lain & router menerimanya
+    for (final target in _cachedTargets) {
+      _sendDirectPacket(packet, target);
+    }
+  }
+
+  /// Mengambil alih hak bicara (estafet)
+  void claimBaton() {
+    if (_socket == null) return;
+    final packet = Uint8List.fromList([PacketType.batonClaim.value, _mySenderId]);
+    _sendPacket(packet);
+    Future.delayed(const Duration(milliseconds: 30), () => _sendPacket(packet));
+    Future.delayed(const Duration(milliseconds: 80), () => _sendPacket(packet));
+  }
+
+  /// Melepaskan hak bicara (estafet bebas)
+  void releaseBaton() {
+    if (_socket == null) return;
+    final packet = Uint8List.fromList([PacketType.batonRelease.value, _mySenderId]);
+    _sendPacket(packet);
+    Future.delayed(const Duration(milliseconds: 30), () => _sendPacket(packet));
   }
 
   /// Mengirim status / tahapan rukun ibadah
@@ -350,12 +502,12 @@ class UdpService {
     _lastKnownStage = stage;
     if (_socket == null) return;
     final jsonBytes = utf8.encode(stage.toJson());
-    final packet = Uint8List(1 + jsonBytes.length);
+    final packet = Uint8List(2 + jsonBytes.length);
     packet[0] = PacketType.stage.value;
-    packet.setRange(1, packet.length, jsonBytes);
+    packet[1] = _mySenderId;
+    packet.setRange(2, packet.length, jsonBytes);
 
-    // Kirim BURST 4x (0ms, 40ms, 100ms, 200ms) agar update tahapan
-    // langsung diterima di HP Jamaah saat itu juga secara REALTIME (0 lag)
+    // Kirim BURST agar update tahapan langsung diterima saat itu juga
     _sendPacket(packet);
     Future.delayed(const Duration(milliseconds: 40), () => _sendPacket(packet));
     Future.delayed(const Duration(milliseconds: 100), () => _sendPacket(packet));
@@ -365,31 +517,28 @@ class UdpService {
   /// Mengirim detak jantung (Heartbeat) & Sinkronisasi Otomatis Tahapan Berjalan
   void sendHeartbeat() {
     if (_socket == null) return;
-    final packet = Uint8List.fromList([PacketType.heartbeat.value]);
+    final packet = Uint8List.fromList([PacketType.heartbeat.value, _mySenderId]);
     _sendPacket(packet);
 
-    // Selalu kirimkan tahapan aktif secara berkala agar jamaah yang baru membuka
-    // aplikasi atau sempat terputus langsung tersinkronisasi otomatis
     if (_lastKnownStage != null) {
       final jsonBytes = utf8.encode(_lastKnownStage!.toJson());
-      final stagePacket = Uint8List(1 + jsonBytes.length);
+      final stagePacket = Uint8List(2 + jsonBytes.length);
       stagePacket[0] = PacketType.stage.value;
-      stagePacket.setRange(1, stagePacket.length, jsonBytes);
+      stagePacket[1] = _mySenderId;
+      stagePacket.setRange(2, stagePacket.length, jsonBytes);
       _sendPacket(stagePacket);
     }
   }
 
-  /// Sinyal dari Jamaah ke Ketua untuk mendaftarkan IP di Hotspot
+  /// Sinyal dari Jamaah / Pembimbing untuk mendaftarkan IP
   void sendClientJoin() {
     if (_socket == null) return;
-    final packet = Uint8List.fromList([PacketType.clientJoin.value]);
+    final packet = Uint8List.fromList([PacketType.clientJoin.value, _mySenderId]);
 
-    // 1. Jika sudah tahu IP Ketua, kirim unicast langsung
     if (_leaderAddress != null) {
       _sendDirectPacket(packet, _leaderAddress!);
     }
 
-    // 2. Kirim ke seluruh target gateway & subnet broadcast
     for (final target in _cachedTargets) {
       _sendDirectPacket(packet, target);
     }
@@ -401,19 +550,13 @@ class UdpService {
     } catch (_) {}
   }
 
-  /// Multi-send cerdas:
-  /// 1. UNICAST langsung ke setiap HP Jamaah yang terdaftar (100% tembus Hotspot Android)
-  /// 2. Subnet Broadcast (/24) ke semua interface jaringan
-  /// 3. Multicast & Limited Broadcast sebagai pelengkap
   void _sendPacket(Uint8List packet) {
     if (_socket == null) return;
 
-    // Kirim Unicast ke seluruh Jamaah terdaftar
     for (final client in _knownClients.values) {
       _sendDirectPacket(packet, client.address);
     }
 
-    // Kirim ke seluruh subnet broadcast & gateway terdeteksi
     for (final target in _cachedTargets) {
       _sendDirectPacket(packet, target);
     }

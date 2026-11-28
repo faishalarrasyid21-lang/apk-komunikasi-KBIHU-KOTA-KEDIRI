@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import '../models/app_mode.dart';
 import '../models/stage_model.dart';
@@ -31,9 +32,15 @@ class _LeaderScreenState extends State<LeaderScreen> {
   bool _isOnlineConnected = false;
   double _fontScale = 1.0;
   bool _isHighContrast = false;
+  bool _isOtherLeaderSpeaking = false;
 
   StreamSubscription<int>? _clientCountSub;
   StreamSubscription<bool>? _onlineConnectedSub;
+  StreamSubscription<bool>? _otherLeaderSpeakingSub;
+  StreamSubscription<int>? _batonClaimedSub;
+  StreamSubscription<Uint8List>? _audioSub;
+  StreamSubscription<HajjStage>? _stageSub;
+  StreamSubscription<bool>? _flushSub;
 
   bool get _isOnlineMode => widget.appMode == AppMode.online;
 
@@ -52,6 +59,57 @@ class _LeaderScreenState extends State<LeaderScreen> {
       if (mounted) setState(() => _connectedCount = count);
     });
 
+    // Inisialisasi Audio Player & Recorder
+    await _audioService.initRecorder();
+    await _audioService.initPlayer(); // Pembimbing bisa mendengar rekan saat mic sendiri OFF
+
+    // Dengarkan status jika pembimbing lain sedang memandu doa (Estafet)
+    _otherLeaderSpeakingSub = _udpService.onOtherLeaderSpeaking.listen((isSpeaking) {
+      if (mounted) setState(() => _isOtherLeaderSpeaking = isSpeaking);
+    });
+
+    // Dengarkan jika pembimbing lain mengambil alih estafet
+    _batonClaimedSub = _udpService.onBatonClaimed.listen((claimantId) {
+      if (_isMicOn && mounted) {
+        setState(() => _isMicOn = false);
+        _audioService.stopRecording();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Row(
+              children: [
+                Icon(Icons.swap_calls, color: Colors.white),
+                SizedBox(width: 8),
+                Expanded(child: Text('⚡ Estafet diambil alih oleh Pembimbing lain.')),
+              ],
+            ),
+            duration: Duration(seconds: 3),
+            backgroundColor: Colors.orange,
+          ),
+        );
+      }
+    });
+
+    // Terima audio dari pembimbing lain saat mic sendiri sedang OFF
+    _audioSub = _udpService.onAudioReceived.listen((chunk) {
+      if (!_isMicOn) {
+        _audioService.playChunk(chunk);
+      }
+    });
+
+    // Flush buffer audio saat estafet berganti
+    _flushSub = _udpService.onFlushBuffer.listen((_) {
+      if (!_isMicOn) {
+        _audioService.flushBuffer();
+      }
+    });
+
+    // Sinkronisasi tahapan jika rekan lain mengubah tahapan doa
+    _stageSub = _udpService.onStageReceived.listen((stage) {
+      if (mounted && _currentStage.id != stage.id) {
+        setState(() => _currentStage = stage);
+      }
+    });
+
     // Jika mode online: juga init OnlineService
     if (_isOnlineMode) {
       await _onlineService.connect(
@@ -60,23 +118,45 @@ class _LeaderScreenState extends State<LeaderScreen> {
         if (mounted) setState(() => _isOnlineConnected = connected);
       });
     }
-
-    await _audioService.initRecorder();
   }
 
-  /// Ketuk tombol mic untuk ON / OFF (tanpa perlu tahan)
+  /// Ketuk tombol mic untuk ON / OFF / Ambil Alih Estafet
   void _toggleMic() async {
     if (_isMicOn) {
+      // Matikan mic sendiri & serahkan estafet
       setState(() => _isMicOn = false);
       await _audioService.stopRecording();
+      _udpService.releaseBaton();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Mic dimatikan. Estafet siap diambil rekan pembimbing.'),
+          duration: Duration(seconds: 2),
+          backgroundColor: Color(0xFF0D5C3A),
+        ),
+      );
     } else {
-      setState(() => _isMicOn = true);
+      // Ambil alih estafet & nyalakan mic
+      _udpService.claimBaton();
+      await _audioService.flushBuffer();
+      setState(() {
+        _isMicOn = true;
+        _isOtherLeaderSpeaking = false;
+      });
       await _audioService.startRecording((audioChunk) {
         if (_isMicOn) {
           _udpService.sendAudioChunk(audioChunk);
           if (_isOnlineMode) _onlineService.sendAudioChunk(audioChunk);
         }
       });
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('🎙️ Anda sekarang memegang estafet bimbingan doa.'),
+          duration: Duration(seconds: 2),
+          backgroundColor: Color(0xFF0D5C3A),
+        ),
+      );
     }
   }
 
@@ -183,9 +263,15 @@ class _LeaderScreenState extends State<LeaderScreen> {
   void dispose() {
     if (_isMicOn) {
       _audioService.stopRecording();
+      _udpService.releaseBaton();
     }
     _clientCountSub?.cancel();
     _onlineConnectedSub?.cancel();
+    _otherLeaderSpeakingSub?.cancel();
+    _batonClaimedSub?.cancel();
+    _audioSub?.cancel();
+    _stageSub?.cancel();
+    _flushSub?.cancel();
     _audioService.dispose();
     _udpService.close();
     _onlineService.close();
@@ -557,7 +643,82 @@ class _LeaderScreenState extends State<LeaderScreen> {
 
                     const SizedBox(height: 30),
 
-                    // Section Tombol Mic (Toggle Tap ON / OFF)
+                    // Section Tombol Mic & Status Estafet
+                    // 1. Kartu Status Estafet
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 20),
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                      decoration: BoxDecoration(
+                        color: _isMicOn
+                            ? (_isHighContrast ? Colors.white : Colors.red.shade50)
+                            : (_isOtherLeaderSpeaking
+                                ? (_isHighContrast ? Colors.white : Colors.orange.shade50)
+                                : (_isHighContrast ? Colors.white : const Color(0xFFE8F5E9))),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: _isHighContrast
+                              ? Colors.black
+                              : (_isMicOn
+                                  ? Colors.red.shade400
+                                  : (_isOtherLeaderSpeaking
+                                      ? Colors.orange.shade400
+                                      : const Color(0xFF0D5C3A).withValues(alpha: 0.3))),
+                          width: _isHighContrast ? 2.0 : 1.2,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            _isMicOn
+                                ? Icons.record_voice_over
+                                : (_isOtherLeaderSpeaking ? Icons.headphones_rounded : Icons.swap_calls_rounded),
+                            color: _isHighContrast
+                                ? Colors.black
+                                : (_isMicOn
+                                    ? Colors.red.shade700
+                                    : (_isOtherLeaderSpeaking ? Colors.orange.shade900 : const Color(0xFF0D5C3A))),
+                            size: 24,
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  _isMicOn
+                                      ? 'ANDA SEDANG MEMEGANG ESTAFET'
+                                      : (_isOtherLeaderSpeaking
+                                          ? 'REKAN PEMBIMBING SEDANG MEMANDU'
+                                          : 'ESTAFET BEBAS: SIAP MEMANDU'),
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.bold,
+                                    color: _isHighContrast
+                                        ? Colors.black
+                                        : (_isMicOn
+                                            ? Colors.red.shade900
+                                            : (_isOtherLeaderSpeaking ? Colors.orange.shade900 : const Color(0xFF1B5E20))),
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  _isMicOn
+                                      ? 'Suara Anda disiarkan langsung ke seluruh jamaah.'
+                                      : (_isOtherLeaderSpeaking
+                                          ? 'Suara rekan terdengar di earphone. Ketuk tombol untuk ambil alih.'
+                                          : 'Ketuk tombol mic di bawah untuk mulai memandu doa.'),
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: _isHighContrast ? Colors.black87 : Colors.black54,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+
                     Center(
                       child: Column(
                         children: [
@@ -565,17 +726,24 @@ class _LeaderScreenState extends State<LeaderScreen> {
                             onTap: _toggleMic,
                             child: AnimatedContainer(
                               duration: const Duration(milliseconds: 200),
-                              width: 115,
-                              height: 115,
+                              width: 125,
+                              height: 125,
                               decoration: BoxDecoration(
                                 shape: BoxShape.circle,
-                                color: _isMicOn ? Colors.red.shade600 : const Color(0xFF0D5C3A),
+                                color: _isMicOn
+                                    ? Colors.red.shade600
+                                    : (_isOtherLeaderSpeaking
+                                        ? Colors.orange.shade800
+                                        : (_isHighContrast ? Colors.black : const Color(0xFF0D5C3A))),
+                                border: _isHighContrast ? Border.all(color: Colors.black, width: 3) : null,
                                 boxShadow: [
                                   BoxShadow(
-                                    color: (_isMicOn ? Colors.red : const Color(0xFF0D5C3A))
+                                    color: (_isMicOn
+                                            ? Colors.red
+                                            : (_isOtherLeaderSpeaking ? Colors.orange : const Color(0xFF0D5C3A)))
                                         .withValues(alpha: 0.35),
-                                    blurRadius: _isMicOn ? 20 : 10,
-                                    spreadRadius: _isMicOn ? 6 : 1,
+                                    blurRadius: _isMicOn ? 22 : 12,
+                                    spreadRadius: _isMicOn ? 6 : 2,
                                     offset: const Offset(0, 5),
                                   ),
                                 ],
@@ -584,13 +752,17 @@ class _LeaderScreenState extends State<LeaderScreen> {
                                 mainAxisAlignment: MainAxisAlignment.center,
                                 children: [
                                   Icon(
-                                    _isMicOn ? Icons.mic_rounded : Icons.mic_none_rounded,
+                                    _isMicOn
+                                        ? Icons.mic_rounded
+                                        : (_isOtherLeaderSpeaking ? Icons.swap_calls_rounded : Icons.mic_none_rounded),
                                     color: Colors.white,
                                     size: 42,
                                   ),
                                   const SizedBox(height: 4),
                                   Text(
-                                    _isMicOn ? 'MIC AKTIF' : 'MIC MATI',
+                                    _isMicOn
+                                        ? 'MIC AKTIF'
+                                        : (_isOtherLeaderSpeaking ? 'AMBIL ALIH' : 'SIAP BICARA'),
                                     textAlign: TextAlign.center,
                                     style: const TextStyle(
                                       color: Colors.white,
@@ -599,6 +771,11 @@ class _LeaderScreenState extends State<LeaderScreen> {
                                       letterSpacing: 0.6,
                                     ),
                                   ),
+                                  if (_isOtherLeaderSpeaking && !_isMicOn)
+                                    const Text(
+                                      'ESTAFET',
+                                      style: TextStyle(color: Colors.white70, fontSize: 9, fontWeight: FontWeight.bold),
+                                    ),
                                 ],
                               ),
                             ),
@@ -606,13 +783,17 @@ class _LeaderScreenState extends State<LeaderScreen> {
                           const SizedBox(height: 12),
                           Text(
                             _isMicOn
-                                ? '🔴 Mic Menyala: Suara terdengar di HP jamaah\n(Ketuk untuk mematikan)'
-                                : 'Ketuk tombol untuk mulai bicara',
+                                ? '🔴 Sedang menyiarkan suara ke jamaah\n(Ketuk untuk mematikan / serahkan estafet)'
+                                : (_isOtherLeaderSpeaking
+                                    ? '⚡ Rekan sedang memandu doa\n(Ketuk untuk ambil alih estafet kapan saja)'
+                                    : 'Ketuk tombol untuk mulai memandu doa'),
                             textAlign: TextAlign.center,
                             style: TextStyle(
                               fontSize: 12,
-                              fontWeight: _isMicOn ? FontWeight.bold : FontWeight.normal,
-                              color: _isMicOn ? Colors.red.shade700 : Colors.black54,
+                              fontWeight: (_isMicOn || _isOtherLeaderSpeaking) ? FontWeight.bold : FontWeight.normal,
+                              color: _isMicOn
+                                  ? Colors.red.shade700
+                                  : (_isOtherLeaderSpeaking ? Colors.orange.shade900 : Colors.black54),
                             ),
                           ),
                         ],

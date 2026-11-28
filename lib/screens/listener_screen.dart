@@ -36,6 +36,7 @@ class _ListenerScreenState extends State<ListenerScreen> with SingleTickerProvid
   StreamSubscription? _onlineStageSub;
   StreamSubscription? _onlineHeartbeatSub;
   StreamSubscription? _onlineConnectedSub;
+  StreamSubscription? _flushSub;
 
   bool get _isOnlineMode => widget.appMode == AppMode.online;
 
@@ -83,6 +84,11 @@ class _ListenerScreenState extends State<ListenerScreen> with SingleTickerProvid
       setState(() => _isLeaderOnline = isOnline);
     });
 
+    // Listen flush buffer saat estafet pembimbing berganti
+    _flushSub = _udpService.onFlushBuffer.listen((_) {
+      _audioService.flushBuffer();
+    });
+
     // 3. Jika mode online: juga subscribe via OnlineService
     if (_isOnlineMode) {
       await _onlineService.connect(
@@ -122,6 +128,7 @@ class _ListenerScreenState extends State<ListenerScreen> with SingleTickerProvid
     _onlineStageSub?.cancel();
     _onlineHeartbeatSub?.cancel();
     _onlineConnectedSub?.cancel();
+    _flushSub?.cancel();
     _audioService.dispose();
     _udpService.close();
     _onlineService.close();
@@ -270,7 +277,7 @@ class _ListenerScreenState extends State<ListenerScreen> with SingleTickerProvid
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          _isLeaderSpeaking ? 'KETUA SEDANG BICARA' : 'STANDBY MENDENGAR',
+                          _isLeaderSpeaking ? 'PEMBIMBING SEDANG MEMANDU (ESTAFET)' : 'STANDBY MENDENGAR',
                           style: TextStyle(
                             fontSize: 13,
                             fontWeight: FontWeight.bold,
